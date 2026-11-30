@@ -140,6 +140,7 @@ type App struct {
 	pageRepo              repository.PageRepository
 	entityRepo            repository.EntityRepository
 	cacheSvc              utility.CacheService
+	geoSvc                utility.GeoIPService
 	eventBus              *event.EventBus
 	postCategorySvc       *post_category_service.Service
 	postTagSvc            *post_tag_service.Service
@@ -327,10 +328,7 @@ func NewAppWithOptions(content embed.FS, opts AppOptions) (*App, func(), error) 
 	cacheSvc := utility.NewCacheServiceWithFallback(redisClient)
 
 	tokenSvc := auth.NewTokenService(userRepo, settingSvc, cacheSvc)
-	geoSvc, err := utility.NewGeoIPService(settingSvc)
-	if err != nil {
-		log.Printf("警告: GeoIP 服务初始化失败: %v。IP属地将显示为'未知'", err)
-	}
+	geoSvc := utility.NewGeoIPService(cacheSvc)
 	albumSvc := album.NewAlbumService(albumRepo, tagRepo, albumCategoryRepo, settingSvc)
 	albumCategorySvc := album_category_service.NewService(albumCategoryRepo)
 	storageProviders := make(map[constant.StoragePolicyType]storage.IStorageProvider)
@@ -786,6 +784,7 @@ func NewAppWithOptions(content embed.FS, opts AppOptions) (*App, func(), error) 
 		pageRepo:              pageRepo,
 		entityRepo:            entityRepo,
 		cacheSvc:              cacheSvc,
+		geoSvc:                geoSvc,
 		eventBus:              eventBus,
 		postCategorySvc:       postCategorySvc,
 		postTagSvc:            postTagSvc,
@@ -921,6 +920,11 @@ func (a *App) PostCategoryService() *post_category_service.Service {
 // PostTagService 返回文章标签服务（用于 PRO 版多人共创功能）
 func (a *App) PostTagService() *post_tag_service.Service {
 	return a.postTagSvc
+}
+
+// GeoIPService 返回 IP 定位服务（用于 PRO 版天气组件复用内置数据源轮询）
+func (a *App) GeoIPService() utility.GeoIPService {
+	return a.geoSvc
 }
 
 // CommentService 返回评论服务（用于 PRO 版注入站内通知回调）

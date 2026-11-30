@@ -29,12 +29,12 @@ func (s *authorizationArticleService) GetArticleOwnerID(context.Context, string)
 func (s *authorizationArticleService) Get(context.Context, string) (*model.ArticleResponse, error) {
 	return &model.ArticleResponse{OwnerID: s.ownerID, ContentHTML: "private content", ReviewStatus: s.reviewStatus}, nil
 }
-func (s *authorizationArticleService) CreateWithOptions(_ context.Context, req *model.CreateArticleRequest, _, _ string, _ articleSvc.CreateOptions) (*model.ArticleResponse, error) {
+func (s *authorizationArticleService) CreateWithOptions(_ context.Context, req *model.CreateArticleRequest, _ string, _ articleSvc.CreateOptions) (*model.ArticleResponse, error) {
 	s.writes++
 	s.created = req
 	return &model.ArticleResponse{OwnerID: req.OwnerID, Status: req.Status, ReviewStatus: req.ReviewStatus}, nil
 }
-func (s *authorizationArticleService) Update(_ context.Context, _ string, req *model.UpdateArticleRequest, _, _ string) (*model.ArticleResponse, error) {
+func (s *authorizationArticleService) Update(_ context.Context, _ string, req *model.UpdateArticleRequest, _ string) (*model.ArticleResponse, error) {
 	s.writes++
 	s.updated = req
 	return &model.ArticleResponse{OwnerID: s.ownerID}, nil

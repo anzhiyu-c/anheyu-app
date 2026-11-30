@@ -303,7 +303,7 @@ func (s *Service) Create(ctx context.Context, req *dto.CreateRequest, ip, ua, re
 	}
 	ipLocation := "未知"
 	if ip != "" && s.geoService != nil {
-		location, err := s.geoService.Lookup(ip, referer)
+		location, err := s.geoService.Lookup(ip)
 		if err == nil {
 			ipLocation = location
 		}
@@ -1592,7 +1592,6 @@ func shouldTakeAction(detectedLevel string, configuredLevel string) bool {
 }
 
 // IPLocationResponse IP定位响应结构
-// 与 NSUUU ipip API 响应结构一致
 type IPLocationResponse struct {
 	IP        string `json:"ip"`
 	Country   string `json:"country"`
@@ -1604,16 +1603,14 @@ type IPLocationResponse struct {
 	Address   string `json:"address"`   // 地址
 }
 
-// GetIPLocation 根据IP地址获取地理位置信息
-// 该方法由后端调用第三方API，避免将API密钥暴露给前端
-// referer 参数用于设置 Referer 请求头，以通过 NSUUU API 的白名单验证
-func (s *Service) GetIPLocation(ctx context.Context, clientIP, referer string) (*IPLocationResponse, error) {
+// GetIPLocation 根据IP地址获取地理位置信息（由后端轮询内置的公共定位接口）
+func (s *Service) GetIPLocation(ctx context.Context, clientIP string) (*IPLocationResponse, error) {
 	if s.geoService == nil {
 		return nil, errors.New("IP定位服务未配置")
 	}
 
 	// 调用 GeoIP 服务获取完整位置信息（包含经纬度）
-	result, err := s.geoService.LookupFull(clientIP, referer)
+	result, err := s.geoService.LookupFull(clientIP)
 	if err != nil {
 		log.Printf("[IP定位] 查询失败: IP=%s, 错误=%v", clientIP, err)
 		return nil, fmt.Errorf("IP定位查询失败: %w", err)

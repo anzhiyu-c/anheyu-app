@@ -177,7 +177,7 @@ func TestCreateWithOptionsReplaysSameIdempotencyRequestWithoutSecondTransaction(
 		ContentMd: "first body",
 		Title:     "  ",
 		Summaries: []string{"", "summary"},
-	}, "", "", options)
+	}, "", options)
 	if err != nil {
 		t.Fatalf("first CreateWithOptions() error = %v", err)
 	}
@@ -185,7 +185,7 @@ func TestCreateWithOptionsReplaysSameIdempotencyRequestWithoutSecondTransaction(
 		ContentMd: "first body",
 		Status:    "DRAFT",
 		Summaries: []string{"summary"},
-	}, "", "", options)
+	}, "", options)
 	if err != nil {
 		t.Fatalf("second CreateWithOptions() error = %v", err)
 	}
@@ -208,13 +208,13 @@ func TestCreateWithOptionsRejectsIdempotencyKeyReuseWithDifferentRequest(t *test
 	if _, err := svc.CreateWithOptions(context.Background(), &model.CreateArticleRequest{
 		ContentMd: "first body",
 		Status:    "DRAFT",
-	}, "", "", options); err != nil {
+	}, "", options); err != nil {
 		t.Fatalf("first CreateWithOptions() error = %v", err)
 	}
 	_, err := svc.CreateWithOptions(context.Background(), &model.CreateArticleRequest{
 		ContentMd: "different body",
 		Status:    "DRAFT",
-	}, "", "", options)
+	}, "", options)
 
 	if !errors.Is(err, constant.ErrConflict) {
 		t.Fatalf("second CreateWithOptions() error = %v, want ErrConflict", err)
@@ -230,14 +230,14 @@ func TestCreateWithOptionsScopesIdempotencyKeyByAuthenticatedUser(t *testing.T) 
 		return &model.CreateArticleRequest{ContentMd: "body", Status: "DRAFT"}
 	}
 
-	first, err := svc.CreateWithOptions(context.Background(), request(), "", "", CreateOptions{
+	first, err := svc.CreateWithOptions(context.Background(), request(), "", CreateOptions{
 		ActorUserID:    "user-1",
 		IdempotencyKey: "shared-key",
 	})
 	if err != nil {
 		t.Fatalf("first CreateWithOptions() error = %v", err)
 	}
-	second, err := svc.CreateWithOptions(context.Background(), request(), "", "", CreateOptions{
+	second, err := svc.CreateWithOptions(context.Background(), request(), "", CreateOptions{
 		ActorUserID:    "user-2",
 		IdempotencyKey: "shared-key",
 	})
@@ -257,7 +257,7 @@ func TestCreateWithOptionsRejectsOversizedIdempotencyKey(t *testing.T) {
 	svc, _, txManager := newIdempotencyArticleService(t)
 	_, err := svc.CreateWithOptions(context.Background(), &model.CreateArticleRequest{
 		Status: "DRAFT",
-	}, "", "", CreateOptions{
+	}, "", CreateOptions{
 		ActorUserID:    "user-1",
 		IdempotencyKey: strings.Repeat("k", maxIdempotencyKeyLength+1),
 	})
@@ -274,7 +274,7 @@ func TestCreateWithOptionsRejectsBlankIdempotencyKey(t *testing.T) {
 	svc, _, txManager := newIdempotencyArticleService(t)
 	_, err := svc.CreateWithOptions(context.Background(), &model.CreateArticleRequest{
 		Status: "DRAFT",
-	}, "", "", CreateOptions{
+	}, "", CreateOptions{
 		ActorUserID:           "user-1",
 		IdempotencyKey:        " \t ",
 		IdempotencyKeyPresent: true,
@@ -304,7 +304,7 @@ func TestCreateWithOptionsRecoversConcurrentUniqueConflictAfterTransaction(t *te
 			article, err := svc.CreateWithOptions(context.Background(), &model.CreateArticleRequest{
 				ContentMd: "same body",
 				Status:    "DRAFT",
-			}, "", "", options)
+			}, "", options)
 			results <- result{article: article, err: err}
 		}()
 	}
@@ -357,7 +357,7 @@ func TestCreateWithOptionsReplaysScheduledRequestAfterScheduledTimePassed(t *tes
 		digest: digest,
 	}
 
-	replayed, err := svc.CreateWithOptions(context.Background(), request(), "", "", options)
+	replayed, err := svc.CreateWithOptions(context.Background(), request(), "", options)
 	if err != nil {
 		t.Fatalf("replayed CreateWithOptions() error = %v", err)
 	}

@@ -85,7 +85,7 @@ func TestCreateRejectsBlankTitleAfterScheduledStatusNormalization(t *testing.T) 
 		Title:       " \t ",
 		Status:      "DRAFT",
 		ScheduledAt: &future,
-	}, "", "")
+	}, "")
 
 	if !errors.Is(err, constant.ErrBadRequest) {
 		t.Fatalf("Create() error = %v, want ErrBadRequest", err)
@@ -110,7 +110,7 @@ func TestUpdateRejectsBlankTitleAfterScheduledStatusNormalization(t *testing.T) 
 
 	_, err := svc.Update(context.Background(), "article-id", &model.UpdateArticleRequest{
 		ScheduledAt: &future,
-	}, "", "")
+	}, "")
 
 	if !errors.Is(err, constant.ErrBadRequest) {
 		t.Fatalf("Update() error = %v, want ErrBadRequest", err)
@@ -135,7 +135,7 @@ func TestUpdateDoesNotWriteTitleWhenOnlyStatusWasRequested(t *testing.T) {
 
 	_, err := svc.Update(context.Background(), "article-id", &model.UpdateArticleRequest{
 		Status: &published,
-	}, "", "")
+	}, "")
 
 	if !errors.Is(err, errUnexpectedArticleWrite) {
 		t.Fatalf("Update() error = %v, want errUnexpectedArticleWrite", err)
@@ -170,7 +170,7 @@ func TestUpdateMapsMissingArticleFromRealRepositoryToErrNotFound(t *testing.T) {
 		txManager: articleValidationTransactionManager{repo: repo},
 	}
 
-	_, err = svc.Update(context.Background(), publicID, &model.UpdateArticleRequest{}, "", "")
+	_, err = svc.Update(context.Background(), publicID, &model.UpdateArticleRequest{}, "")
 	if !errors.Is(err, constant.ErrNotFound) {
 		t.Fatalf("Update() error = %v, want ErrNotFound", err)
 	}

@@ -575,10 +575,7 @@ func (h *Handler) GetIPLocation(c *gin.Context) {
 	// 获取客户端真实 IP
 	clientIP := util.GetRealClientIP(c)
 
-	// 获取客户端 Referer，用于 NSUUU API 白名单验证
-	referer := c.GetHeader("Referer")
-
-	info, err := h.svc.GetIPLocation(c.Request.Context(), clientIP, referer)
+	info, err := h.svc.GetIPLocation(c.Request.Context(), clientIP)
 	if err != nil {
 		response.Fail(c, http.StatusInternalServerError, err.Error())
 		return

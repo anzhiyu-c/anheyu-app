@@ -314,8 +314,6 @@ func (h *Handler) Create(c *gin.Context) {
 
 	// 使用改进的IP获取方法，优先检查代理头部
 	clientIP := util.GetRealClientIP(c)
-	// 获取客户端 Referer，用于 NSUUU API 白名单验证
-	referer := c.GetHeader("Referer")
 	idempotencyValues, idempotencyKeyPresent := c.Request.Header[http.CanonicalHeaderKey("Idempotency-Key")]
 	if len(idempotencyValues) > 1 {
 		response.Fail(c, http.StatusBadRequest, "Idempotency-Key 只能提供一次")
@@ -326,13 +324,12 @@ func (h *Handler) Create(c *gin.Context) {
 		idempotencyKey = idempotencyValues[0]
 	}
 
-	// 调用 Service 时传递 IP 地址和 Referer
+	// 调用 Service 时传递 IP 地址（用于自动获取IP属地）
 	log.Printf("[Handler.Create] 调用 Service.Create...")
 	article, err := h.svc.CreateWithOptions(
 		c.Request.Context(),
 		&req,
 		clientIP,
-		referer,
 		articleSvc.CreateOptions{
 			ActorUserID:           claims.UserID,
 			IdempotencyKey:        idempotencyKey,
@@ -560,13 +557,11 @@ func (h *Handler) Update(c *gin.Context) {
 
 	// 使用改进的IP获取方法，优先检查代理头部
 	clientIP := util.GetRealClientIP(c)
-	// 获取客户端 Referer，用于 NSUUU API 白名单验证
-	referer := c.GetHeader("Referer")
 	log.Printf("[Handler.Update] 准备更新文章，获取到的真实 IP 是: %s", clientIP)
 
-	// 将 clientIP 和 Referer 传递给 Service 层
+	// 将 clientIP 传递给 Service 层
 	log.Printf("[Handler.Update] 调用 Service.Update...")
-	article, err := h.svc.Update(c.Request.Context(), id, &req, clientIP, referer)
+	article, err := h.svc.Update(c.Request.Context(), id, &req, clientIP)
 	if err != nil {
 		log.Printf("[Handler.Update] ❌ Service.Update 失败: %v", err)
 		response.Fail(c, mutationErrorStatus(err), "更新文章失败: "+err.Error())

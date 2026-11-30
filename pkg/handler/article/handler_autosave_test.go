@@ -25,7 +25,6 @@ func (s failingArticleService) Create(
 	context.Context,
 	*model.CreateArticleRequest,
 	string,
-	string,
 ) (*model.ArticleResponse, error) {
 	return nil, s.err
 }
@@ -33,7 +32,6 @@ func (s failingArticleService) Create(
 func (s failingArticleService) CreateWithOptions(
 	context.Context,
 	*model.CreateArticleRequest,
-	string,
 	string,
 	articleSvc.CreateOptions,
 ) (*model.ArticleResponse, error) {
@@ -44,7 +42,6 @@ func (s failingArticleService) Update(
 	context.Context,
 	string,
 	*model.UpdateArticleRequest,
-	string,
 	string,
 ) (*model.ArticleResponse, error) {
 	return nil, s.err
@@ -116,7 +113,7 @@ type capturingArticleService struct {
 func (s *capturingArticleService) CreateWithOptions(
 	_ context.Context,
 	_ *model.CreateArticleRequest,
-	_, _ string,
+	_ string,
 	options articleSvc.CreateOptions,
 ) (*model.ArticleResponse, error) {
 	s.options = &options
