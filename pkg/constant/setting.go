@@ -317,8 +317,6 @@ const (
 	KeySmtpReplyToEmail        SettingKey = "SMTP_REPLY_TO_EMAIL"
 	KeySmtpForceSSL            SettingKey = "SMTP_FORCE_SSL"
 	KeyLocalFileSigningSecret  SettingKey = "LOCAL_FILE_SIGNING_SECRET"
-	KeyIPAPI                   SettingKey = "IP_API"
-	KeyIPAPIToKen              SettingKey = "IP_API_TOKEN"
 
 	// --- 关于页面配置 ---
 	KeyAboutPageName                 SettingKey = "about.page.name"

@@ -785,10 +785,8 @@ func (s *visitorStatService) batchWriteVisit(ctx context.Context, c *gin.Context
 	// 创建访问日志
 	userAgent := c.GetHeader("User-Agent")
 	clientIP := s.getClientIP(c)
-	// 获取客户端 Referer，用于 NSUUU API 白名单验证
-	httpReferer := c.GetHeader("Referer")
 	visitorID := s.generateVisitorID(clientIP, userAgent)
-	country, region, city := s.getGeoLocation(clientIP, httpReferer)
+	country, region, city := s.getGeoLocation(clientIP)
 	browser, os, device := s.parseUserAgent(userAgent)
 
 	log := &ent.VisitorLog{
@@ -1105,13 +1103,12 @@ func (s *visitorStatService) generateVisitorID(ip, userAgent string) string {
 }
 
 // 获取地理位置信息
-// referer 参数用于 NSUUU API 白名单验证
-func (s *visitorStatService) getGeoLocation(ip, referer string) (country, region, city string) {
+func (s *visitorStatService) getGeoLocation(ip string) (country, region, city string) {
 	if s.geoipService == nil {
 		return "未知", "未知", "未知"
 	}
 
-	location, err := s.geoipService.Lookup(ip, referer)
+	location, err := s.geoipService.Lookup(ip)
 	if err != nil {
 		return "未知", "未知", "未知"
 	}

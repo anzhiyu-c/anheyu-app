@@ -69,10 +69,10 @@ type Service interface {
 	UploadArticleImage(ctx context.Context, ownerID uint, fileReader io.Reader, originalFilename string) (fileURL string, publicFileID string, err error)
 	// UploadArticleImageWithGroup 上传文章图片，并检查用户组权限
 	UploadArticleImageWithGroup(ctx context.Context, ownerID, userGroupID uint, fileReader io.Reader, originalFilename string) (fileURL string, publicFileID string, err error)
-	Create(ctx context.Context, req *model.CreateArticleRequest, ip, referer string) (*model.ArticleResponse, error)
-	CreateWithOptions(ctx context.Context, req *model.CreateArticleRequest, ip, referer string, options CreateOptions) (*model.ArticleResponse, error)
+	Create(ctx context.Context, req *model.CreateArticleRequest, ip string) (*model.ArticleResponse, error)
+	CreateWithOptions(ctx context.Context, req *model.CreateArticleRequest, ip string, options CreateOptions) (*model.ArticleResponse, error)
 	Get(ctx context.Context, publicID string) (*model.ArticleResponse, error)
-	Update(ctx context.Context, publicID string, req *model.UpdateArticleRequest, ip, referer string) (*model.ArticleResponse, error)
+	Update(ctx context.Context, publicID string, req *model.UpdateArticleRequest, ip string) (*model.ArticleResponse, error)
 	Delete(ctx context.Context, publicID string) error
 	BatchDelete(ctx context.Context, publicIDs []string) (*BatchDeleteResult, error)
 	List(ctx context.Context, options *model.ListArticlesOptions) (*model.ArticleListResponse, error)
@@ -1107,16 +1107,15 @@ func (s *serviceImpl) replayCreateByIdempotencyKey(
 }
 
 // Create 处理创建新文章的完整业务流程。
-// referer 参数用于 NSUUU API 白名单验证
-func (s *serviceImpl) Create(ctx context.Context, req *model.CreateArticleRequest, ip, referer string) (*model.ArticleResponse, error) {
-	return s.CreateWithOptions(ctx, req, ip, referer, CreateOptions{})
+func (s *serviceImpl) Create(ctx context.Context, req *model.CreateArticleRequest, ip string) (*model.ArticleResponse, error) {
+	return s.CreateWithOptions(ctx, req, ip, CreateOptions{})
 }
 
 // CreateWithOptions 处理创建文章，并支持按认证用户隔离的可选幂等创建。
 func (s *serviceImpl) CreateWithOptions(
 	ctx context.Context,
 	req *model.CreateArticleRequest,
-	ip, referer string,
+	ip string,
 	options CreateOptions,
 ) (*model.ArticleResponse, error) {
 	scheduledAt, err := normalizeCreateArticlePayload(req)
@@ -1163,7 +1162,7 @@ func (s *serviceImpl) CreateWithOptions(
 				log.Printf("[新增文章] ❌ IP属地设为'未知' - 原因: GeoIP服务未初始化 (IP: %s)", ip)
 			} else {
 				log.Printf("[新增文章] 开始调用GeoIP服务查询IP属地 - IP: %s", ip)
-				location, err := s.geoService.Lookup(ip, referer)
+				location, err := s.geoService.Lookup(ip)
 				if err == nil {
 					ipLocation = location
 					log.Printf("[新增文章]IP属地自动获取成功 - IP: %s, 结果: %s", ip, ipLocation)
@@ -1433,8 +1432,7 @@ func (s *serviceImpl) GetPublicByID(ctx context.Context, publicID string) (*mode
 }
 
 // Update 处理更新文章的业务逻辑。
-// referer 参数用于 NSUUU API 白名单验证
-func (s *serviceImpl) Update(ctx context.Context, publicID string, req *model.UpdateArticleRequest, ip, referer string) (*model.ArticleResponse, error) {
+func (s *serviceImpl) Update(ctx context.Context, publicID string, req *model.UpdateArticleRequest, ip string) (*model.ArticleResponse, error) {
 	// 如果更新了 abbrlink，进行验证
 	if req.Abbrlink != nil {
 		dbID, _, err := idgen.DecodePublicID(publicID)
