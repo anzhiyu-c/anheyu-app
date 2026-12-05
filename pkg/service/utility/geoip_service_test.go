@@ -48,6 +48,13 @@ const (
 	bodyNoCoords = `{"code":0,"data":{"addr":"x","country":"中国","province":"广东","city":"深圳","isp":"电信","latitude":"","longitude":""}}`
 )
 
+// 以下两个是 https://api.internetdata.io/<ip> 免 Key 请求的真实响应（保留了全部字段）
+const (
+	bodyInternetDataGoogle = `{"ip":"8.8.8.8","is_bogon":false,"is_tor":false,"is_relay":false,"is_anycast":true,"location":{"continent":"NA","continent_name":"North America","country":"US","country_name":"United States","timezone":"America/Los_Angeles","currency_code":"USD","currency_name":"Dollar","currency_symbol":"$","flag_emoji":"🇺🇸","flag_unicode":"U+1F1FA U+1F1F8"},"tor":{},"relay":{},"asn":{"asn":15169,"name":"Google LLC","domain":"google.com","prefix":"8.8.8.0/24","country":"US","rpki_status":"valid"},"hostname":"dns.google"}`
+	bodyInternetDataBogon  = `{"ip":"192.168.1.1","is_bogon":true,"is_tor":false,"is_relay":false,"is_anycast":false,"location":{"continent":"","continent_name":"","country":"","country_name":"","timezone":"","currency_code":"","currency_name":"","currency_symbol":"","flag_emoji":"","flag_unicode":""},"tor":{},"relay":{},"asn":{"asn":0,"name":"","domain":"","prefix":"","country":"","rpki_status":""},"hostname":""}`
+	bodyCountryOnly        = `{"code":0,"data":{"addr":"x","country":"中国","province":"","city":"","latitude":"","longitude":""}}`
+)
+
 func newTestGeoService(t *testing.T, providers ...geoProvider) *smartGeoIPService {
 	t.Helper()
 	cache := NewMemoryCacheService()
@@ -205,6 +212,8 @@ func TestGeoProviderParsers(t *testing.T) {
 		{name: "ip-api.com-private", parse: parseIPAPIComGeo, body: `{"status":"fail","message":"private range","query":"192.168.1.1"}`, noData: true},
 		{name: "mir6", parse: parseMir6Geo, body: `{"code":200,"msg":"success","data":{"ip":"202.96.134.133","country":"中国","province":"广东省","city":"深圳市","isp":"中国电信"}}`, want: "广东 深圳"},
 		{name: "mir6-anycast", parse: parseMir6Geo, body: `{"code":200,"msg":"success","data":{"ip":"2001:4860:4860::8888","country":"全球任播地址","province":"","city":""}}`, noData: true},
+		{name: "internetdata", parse: parseInternetDataGeo, body: bodyInternetDataGoogle, want: "United States"},
+		{name: "internetdata-bogon", parse: parseInternetDataGeo, body: bodyInternetDataBogon, noData: true},
 		{name: "autonomous-region", parse: parseIPWhoIsGeo, body: `{"ip":"1.1.1.1","success":true,"country":"中国","region":"广西壮族自治区","city":"南宁市","latitude":22.8,"longitude":108.3}`, want: "广西 南宁", coords: true},
 		{name: "municipality", parse: parseIP9Geo, body: `{"ret":200,"data":{"ip":"240c::6666","country":"中国","prov":"北京市","city":"北京市","lng":"116.41","lat":"39.90"}}`, want: "北京", coords: true},
 	}
@@ -230,6 +239,46 @@ func TestGeoProviderParsers(t *testing.T) {
 				t.Fatalf("coords = %v, want %v (%+v)", hasGeoCoords(r), tc.coords, r)
 			}
 		})
+	}
+}
+
+func TestParseInternetDataGeoUsesASNNameAsISP(t *testing.T) {
+	r, err := parseInternetDataGeo([]byte(bodyInternetDataGoogle))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Country != "United States" || r.ISP != "Google LLC" || r.Province != "" || r.City != "" || hasGeoCoords(r) {
+		t.Fatalf("unexpected result %+v", r)
+	}
+}
+
+func TestGeoIPFallbackProviderOnlyWhenOthersFail(t *testing.T) {
+	fb := newFakeGeoUpstream(t, bodyCountryOnly)
+	main := newFakeGeoUpstream(t, bodyShenzhen)
+	fbProvider := fb.provider("fallback", false)
+	fbProvider.fallback = true
+	// 兜底数据源排在列表最前，也不应被轮询到
+	svc := newTestGeoService(t, fbProvider, main.provider("main", true))
+
+	for i := 0; i < 4; i++ {
+		if loc, err := svc.Lookup(fmt.Sprintf("202.96.134.%d", i+1)); err != nil || loc != "广东 深圳" {
+			t.Fatalf("Lookup %d = %q, %v", i, loc, err)
+		}
+		if full, err := svc.LookupFull(fmt.Sprintf("202.96.135.%d", i+1)); err != nil || full.City != "深圳" {
+			t.Fatalf("LookupFull %d = %+v, %v", i, full, err)
+		}
+	}
+	if fb.hits.Load() != 0 {
+		t.Fatalf("fallback provider should not be queried while others answer, hits=%d", fb.hits.Load())
+	}
+
+	main.fail.Store(true)
+	loc, err := svc.Lookup("202.96.134.200")
+	if err != nil || loc != "中国" {
+		t.Fatalf("fallback provider should answer once the others fail: %q, %v", loc, err)
+	}
+	if fb.hits.Load() != 1 {
+		t.Fatalf("expected one fallback request, got %d", fb.hits.Load())
 	}
 }
 

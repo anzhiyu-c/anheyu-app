@@ -20,15 +20,17 @@ import (
 type geoProvider struct {
 	name      string
 	hasCoords bool // 是否返回经纬度（天气组件依赖）
+	fallback  bool // 仅兜底：排在所有常规数据源之后，其他数据源都没有给出完整结果时才会用到
 	buildURL  func(ip string) string
 	parse     func(body []byte) (*GeoIPResult, error)
 }
 
-// defaultGeoProviders 返回内置数据源列表。均为免 Key 接口、返回中文地名，支持 IPv4/IPv6：
+// defaultGeoProviders 返回内置数据源列表。均为免 Key 接口，支持 IPv4/IPv6，除 internetdata 外返回中文地名：
 //   - bilibili：国内 IP 精度高、速度快，境外 IP 质量差（会被判定为无数据后转下一个）
 //   - ip9：国内 IP 与 IPv6 覆盖好，境外 IP 仅到国家级
 //   - ipwho.is / ip-api.com：境外 IP 覆盖好，lang=zh-CN 返回中文（部分为繁体或英文）
 //   - mir6：无经纬度，仅用于归属地展示兜底
+//   - internetdata：免 Key 仅到国家级（英文国家名），ASN 名称作为运营商，无经纬度；只在其他数据源都失败时兜底
 func defaultGeoProviders() []geoProvider {
 	return []geoProvider{
 		{
@@ -71,6 +73,15 @@ func defaultGeoProviders() []geoProvider {
 				return "https://api.mir6.com/api/ip_json?ip=" + url.QueryEscape(ip)
 			},
 			parse: parseMir6Geo,
+		},
+		{
+			name:      "internetdata",
+			hasCoords: false,
+			fallback:  true,
+			buildURL: func(ip string) string {
+				return "https://api.internetdata.io/" + url.PathEscape(ip)
+			},
+			parse: parseInternetDataGeo,
 		},
 	}
 }
@@ -231,6 +242,30 @@ func parseMir6Geo(body []byte) (*GeoIPResult, error) {
 		Province: resp.Data.Province,
 		City:     resp.Data.City,
 		ISP:      resp.Data.ISP,
+	}, nil
+}
+
+func parseInternetDataGeo(body []byte) (*GeoIPResult, error) {
+	var resp struct {
+		IP       string `json:"ip"`
+		IsBogon  bool   `json:"is_bogon"`
+		Location struct {
+			CountryName string `json:"country_name"`
+		} `json:"location"`
+		ASN struct {
+			Name string `json:"name"`
+		} `json:"asn"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("解析响应失败: %w", err)
+	}
+	if resp.IsBogon {
+		return nil, fmt.Errorf("%w: 保留地址", errGeoNoData)
+	}
+	return &GeoIPResult{
+		IP:      resp.IP,
+		Country: resp.Location.CountryName,
+		ISP:     resp.ASN.Name,
 	}, nil
 }
 

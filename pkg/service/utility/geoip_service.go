@@ -182,7 +182,7 @@ func (s *smartGeoIPService) resolve(ipStr string, needCoords bool) (*GeoIPResult
 }
 
 // orderedProviders 生成本次查询的数据源顺序：从轮询游标开始，健康的在前、冷却中的在后（兜底）；
-// needCoords 时把能返回经纬度的数据源排在前面。
+// 仅兜底（fallback）的数据源始终排在最后；needCoords 时把能返回经纬度的数据源排在前面。
 func (s *smartGeoIPService) orderedProviders(needCoords bool) []*geoProviderState {
 	n := len(s.providers)
 	if n == 0 {
@@ -201,6 +201,9 @@ func (s *smartGeoIPService) orderedProviders(needCoords bool) []*geoProviderStat
 		}
 	}
 	ordered := append(healthy, cooling...)
+	slices.SortStableFunc(ordered, func(a, b *geoProviderState) int {
+		return boolRank(a.fallback) - boolRank(b.fallback)
+	})
 	if needCoords {
 		slices.SortStableFunc(ordered, func(a, b *geoProviderState) int {
 			return boolRank(!a.hasCoords) - boolRank(!b.hasCoords)
