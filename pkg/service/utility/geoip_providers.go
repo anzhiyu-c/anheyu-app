@@ -20,7 +20,7 @@ import (
 type geoProvider struct {
 	name      string
 	hasCoords bool // 是否返回经纬度（天气组件依赖）
-	fallback  bool // 仅兜底：排在所有常规数据源之后，其他数据源都没有给出完整结果时才会用到
+	fallback  bool // 仅兜底：不参与轮询，其他数据源都没有给出可用结果时才会请求
 	buildURL  func(ip string) string
 	parse     func(body []byte) (*GeoIPResult, error)
 }
@@ -30,7 +30,7 @@ type geoProvider struct {
 //   - ip9：国内 IP 与 IPv6 覆盖好，境外 IP 仅到国家级
 //   - ipwho.is / ip-api.com：境外 IP 覆盖好，lang=zh-CN 返回中文（部分为繁体或英文）
 //   - mir6：无经纬度，仅用于归属地展示兜底
-//   - internetdata：免 Key 仅到国家级（英文国家名），ASN 名称作为运营商，无经纬度；只在其他数据源都失败时兜底
+//   - internetdata：免 Key 仅到国家级（英文国家名），ASN 名称作为运营商，无经纬度；只在其他数据源都没有可用结果时兜底
 func defaultGeoProviders() []geoProvider {
 	return []geoProvider{
 		{

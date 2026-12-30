@@ -282,6 +282,77 @@ func TestGeoIPFallbackProviderOnlyWhenOthersFail(t *testing.T) {
 	}
 }
 
+// 已有可用的部分结果时，仅到国家级的兜底数据源无法改善它，不应再收到访客 IP
+func TestGeoIPFallbackSkippedWhenPartialResultExists(t *testing.T) {
+	cases := []struct {
+		name   string
+		body   string
+		lookup func(svc *smartGeoIPService, ip string) (string, error)
+		want   string
+	}{
+		{name: "Lookup 只有国家", body: bodyCountryOnly, want: "中国", lookup: func(svc *smartGeoIPService, ip string) (string, error) {
+			return svc.Lookup(ip)
+		}},
+		{name: "LookupFull 有城市无经纬度", body: bodyNoCoords, want: "深圳", lookup: func(svc *smartGeoIPService, ip string) (string, error) {
+			full, err := svc.LookupFull(ip)
+			if err != nil {
+				return "", err
+			}
+			return full.City, nil
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			main := newFakeGeoUpstream(t, tc.body)
+			fb := newFakeGeoUpstream(t, bodyCountryOnly)
+			fbProvider := fb.provider("fallback", false)
+			fbProvider.fallback = true
+			svc := newTestGeoService(t, main.provider("main", true), fbProvider)
+
+			const ip = "202.96.134.133"
+			if got, err := tc.lookup(svc, ip); err != nil || got != tc.want {
+				t.Fatalf("lookup = %q, %v, want %q", got, err, tc.want)
+			}
+			// 之后常规数据源全部失败，缓存中的部分结果仍优于兜底数据源的国家
+			main.fail.Store(true)
+			if got, err := tc.lookup(svc, ip); err != nil || got != tc.want {
+				t.Fatalf("lookup from cached partial = %q, %v, want %q", got, err, tc.want)
+			}
+			if fb.hits.Load() != 0 {
+				t.Fatalf("fallback provider must not be queried when a partial result exists, hits=%d", fb.hits.Load())
+			}
+		})
+	}
+}
+
+func TestGeoIPRotationStaysEvenWithFallback(t *testing.T) {
+	const regular, rounds = 5, 6
+	fb := newFakeGeoUpstream(t, bodyCountryOnly)
+	fbProvider := fb.provider("fallback", false)
+	fbProvider.fallback = true
+	providers := []geoProvider{fbProvider}
+	upstreams := make([]*fakeGeoUpstream, regular)
+	for i := range upstreams {
+		upstreams[i] = newFakeGeoUpstream(t, bodyShenzhen)
+		providers = append(providers, upstreams[i].provider(fmt.Sprintf("p%d", i), true))
+	}
+	svc := newTestGeoService(t, providers...)
+
+	for i := 0; i < regular*rounds; i++ {
+		if _, err := svc.Lookup(fmt.Sprintf("202.96.134.%d", i+1)); err != nil {
+			t.Fatalf("Lookup %d failed: %v", i, err)
+		}
+	}
+	for i, u := range upstreams {
+		if u.hits.Load() != rounds {
+			t.Errorf("p%d hits=%d, want %d", i, u.hits.Load(), rounds)
+		}
+	}
+	if fb.hits.Load() != 0 {
+		t.Errorf("fallback hits=%d, want 0", fb.hits.Load())
+	}
+}
+
 // TestGeoIPLiveProviders 实际请求内置的公共数据源，确认每个都可用。
 // 默认跳过，运行方式：GEOIP_LIVE_TEST=1 go test ./pkg/service/utility -run TestGeoIPLiveProviders -v
 func TestGeoIPLiveProviders(t *testing.T) {
