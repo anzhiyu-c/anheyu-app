@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -197,31 +198,7 @@ func (h *DirectLinkHandler) HandleDirectDownload(c *gin.Context) {
 			}
 		}
 
-		// 本地存储：直接流式传输
-		// 直链内容为公开文件，允许浏览器与 CDN 缓存 7 天；同时清除全局防缓存中间件留下的
-		// Pragma / Expires，否则部分代理与浏览器仍会按 no-cache 每次回源（例如站点 favicon）。
-		c.Header("Cache-Control", "public, max-age=604800")
-		c.Writer.Header().Del("Pragma")
-		c.Writer.Header().Del("Expires")
-
-		encodedFileName := url.QueryEscape(filename)
-		c.Header("Content-Disposition", fmt.Sprintf("attachment; filename*=UTF-8''%s", encodedFileName))
-
-		// 确定 Content-Type：优先使用数据库中的 MimeType，如果为空或无效则根据文件扩展名推断
-		contentType := file.PrimaryEntity.MimeType.String
-		if contentType == "" || contentType == "text/plain" {
-			// 如果 MimeType 为空或是 text/plain，根据文件扩展名推断
-			contentType = getContentTypeFromFilename(filename)
-		}
-		c.Header("Content-Type", contentType)
-		c.Header("Content-Length", fmt.Sprintf("%d", file.Size))
-
-		throttledWriter := utils.NewThrottledWriter(c.Writer, speedLimit, c.Request.Context())
-
-		err = provider.Stream(c.Request.Context(), policy, file.PrimaryEntity.Source.String, throttledWriter)
-		if err != nil {
-			log.Printf("下载文件 [FileID: %d] 时流式传输失败: %v", file.ID, err)
-		}
+		h.serveOriginalLocal(c, file, policy, provider, filename, speedLimit)
 	} else {
 		// 云存储：重定向到直接下载链接
 		// 获取请求中的查询参数（用于图片处理，如 ?imageMogr2/format/avif）
@@ -259,6 +236,88 @@ func (h *DirectLinkHandler) HandleDirectDownload(c *gin.Context) {
 		// 302重定向到云存储的直接下载链接
 		c.Redirect(http.StatusFound, downloadURL)
 	}
+}
+
+// serveOriginalLocal 流式返回本地原图，支持条件缓存校验（ETag / If-Modified-Since）。
+func (h *DirectLinkHandler) serveOriginalLocal(
+	c *gin.Context,
+	file *model.File,
+	policy *model.StoragePolicy,
+	provider storage.IStorageProvider,
+	filename string,
+	speedLimit int64,
+) {
+	// 直链内容为公开文件，允许浏览器与 CDN 缓存 7 天；同时清除全局防缓存中间件留下的
+	// Pragma / Expires，否则部分代理与浏览器仍会按 no-cache 每次回源（例如站点 favicon）。
+	c.Header("Cache-Control", "public, max-age=604800")
+	c.Writer.Header().Del("Pragma")
+	c.Writer.Header().Del("Expires")
+
+	// 条件请求校验：ETag 优先于 If-Modified-Since，命中时直接 304 避免重复传输原图。
+	etag := localFileETag(file)
+	c.Header("ETag", etag)
+	lastModified := file.UpdatedAt
+	if !lastModified.IsZero() {
+		c.Header("Last-Modified", lastModified.UTC().Format(http.TimeFormat))
+	}
+	if image_style.MatchesIfNoneMatch(c.GetHeader("If-None-Match"), etag) {
+		c.Status(http.StatusNotModified)
+		return
+	}
+	if c.GetHeader("If-None-Match") == "" && isNotModifiedSince(c.GetHeader("If-Modified-Since"), lastModified) {
+		c.Status(http.StatusNotModified)
+		return
+	}
+
+	encodedFileName := url.QueryEscape(filename)
+	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename*=UTF-8''%s", encodedFileName))
+
+	// 确定 Content-Type：优先使用数据库中的 MimeType，如果为空或无效则根据文件扩展名推断
+	contentType := file.PrimaryEntity.MimeType.String
+	if contentType == "" || contentType == "text/plain" {
+		// 如果 MimeType 为空或是 text/plain，根据文件扩展名推断
+		contentType = getContentTypeFromFilename(filename)
+	}
+	c.Header("Content-Type", contentType)
+	c.Header("Content-Length", fmt.Sprintf("%d", file.Size))
+
+	throttledWriter := utils.NewThrottledWriter(c.Writer, speedLimit, c.Request.Context())
+
+	err := provider.Stream(c.Request.Context(), policy, file.PrimaryEntity.Source.String, throttledWriter)
+	if err != nil {
+		log.Printf("下载文件 [FileID: %d] 时流式传输失败: %v", file.ID, err)
+	}
+}
+
+// localFileETag 返回本地原图直链的 ETag；优先使用存储实体记录的内容哈希，
+// 取不到时退化为文件 ID/大小/更新时间的组合值。
+func localFileETag(file *model.File) string {
+	if file.PrimaryEntity != nil && file.PrimaryEntity.Etag.Valid {
+		if tag := strings.TrimSpace(file.PrimaryEntity.Etag.String); tag != "" {
+			tag = strings.TrimPrefix(tag, "W/")
+			tag = strings.Trim(tag, `"`)
+			if tag != "" {
+				return `"` + tag + `"`
+			}
+		}
+	}
+	updated := int64(0)
+	if !file.UpdatedAt.IsZero() {
+		updated = file.UpdatedAt.UnixNano()
+	}
+	return fmt.Sprintf(`"%x-%x-%x"`, file.ID, file.Size, updated)
+}
+
+// isNotModifiedSince 判断 If-Modified-Since 是否命中（HTTP-date 精度为秒）。
+func isNotModifiedSince(headerValue string, lastModified time.Time) bool {
+	if headerValue == "" || lastModified.IsZero() {
+		return false
+	}
+	since, err := http.ParseTime(headerValue)
+	if err != nil {
+		return false
+	}
+	return !lastModified.Truncate(time.Second).After(since)
 }
 
 // extractLocalStyleName 从路径中分离出本地策略适用的命名样式。

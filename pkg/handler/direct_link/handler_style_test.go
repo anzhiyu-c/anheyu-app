@@ -68,12 +68,14 @@ func newDirectLinkHandlerForStyleTest(
 	provider storage.IStorageProvider,
 ) *DirectLinkHandler {
 	file := &model.File{
-		ID:   42,
-		Name: "a.jpg",
-		Size: 8,
+		ID:        42,
+		Name:      "a.jpg",
+		Size:      8,
+		UpdatedAt: time.Unix(1_700_000_000, 0),
 		PrimaryEntity: &model.FileStorageEntity{
 			Source:   sql.NullString{String: "/a.jpg", Valid: true},
 			MimeType: sql.NullString{String: "image/jpeg", Valid: true},
+			Etag:     sql.NullString{String: "orig-content-v1", Valid: true},
 		},
 	}
 	policy := &model.StoragePolicy{ID: 7, Type: constant.PolicyTypeLocal}
@@ -372,5 +374,109 @@ func TestHandleDirectDownload_OriginalStreamOverridesNoCacheHeaders(t *testing.T
 	}
 	if provider.streamCalls != 1 {
 		t.Fatalf("样式不适用时应回退读取原图流一次，实际 %d 次", provider.streamCalls)
+	}
+}
+
+func TestHandleDirectDownload_OriginalStreamConditionalRequests(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	styleSvc := &recordingStyleService{err: image_style.ErrStyleNotApplicable}
+	provider := &streamingStorageProvider{body: []byte("ORIGINAL")}
+	h := newDirectLinkHandlerForStyleTest(styleSvc, provider)
+	router := gin.New()
+	router.GET("/api/f/:link/*filename", h.HandleDirectDownload)
+
+	// 首次请求应带 ETag / Last-Modified 并成功返回原图
+	req := httptest.NewRequest(http.MethodGet, "/api/f/public/a.jpg", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("首次请求期望 200，实际 %d", rec.Code)
+	}
+	if got := rec.Header().Get("ETag"); got != `"orig-content-v1"` {
+		t.Fatalf("ETag 期望 \"orig-content-v1\"，实际 %q", got)
+	}
+	if got := rec.Header().Get("Last-Modified"); got != "Tue, 14 Nov 2023 22:13:20 GMT" {
+		t.Fatalf("Last-Modified 不符，实际 %q", got)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), []byte("ORIGINAL")) {
+		t.Fatalf("首次请求响应体不符，实际 %q", rec.Body.Bytes())
+	}
+
+	// If-None-Match 命中 ETag（含弱标签/列表）应返回 304 且不读取文件流
+	for _, header := range []string{`"orig-content-v1"`, `W/"orig-content-v1"`, `"other", "orig-content-v1"`, `*`} {
+		req = httptest.NewRequest(http.MethodGet, "/api/f/public/a.jpg", nil)
+		req.Header.Set("If-None-Match", header)
+		rec = httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotModified {
+			t.Fatalf("If-None-Match=%q 期望 304，实际 %d", header, rec.Code)
+		}
+		if rec.Header().Get("ETag") != `"orig-content-v1"` {
+			t.Fatalf("304 响应 ETag 缺失，实际 %q", rec.Header().Get("ETag"))
+		}
+	}
+	if provider.streamCalls != 1 {
+		t.Fatalf("ETag 命中时不应再读取原图流，累计读取 %d 次", provider.streamCalls)
+	}
+
+	// If-None-Match 不匹配时应忽略 If-Modified-Since 并返回 200
+	req = httptest.NewRequest(http.MethodGet, "/api/f/public/a.jpg", nil)
+	req.Header.Set("If-None-Match", `"stale"`)
+	req.Header.Set("If-Modified-Since", "Tue, 14 Nov 2023 22:13:20 GMT")
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ETag 不匹配期望 200，实际 %d", rec.Code)
+	}
+
+	// If-Modified-Since 不早于 Last-Modified 时返回 304
+	req = httptest.NewRequest(http.MethodGet, "/api/f/public/a.jpg", nil)
+	req.Header.Set("If-Modified-Since", "Tue, 14 Nov 2023 22:13:20 GMT")
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotModified {
+		t.Fatalf("If-Modified-Since 命中期望 304，实际 %d", rec.Code)
+	}
+	// If-Modified-Since 早于 Last-Modified 时返回 200
+	req = httptest.NewRequest(http.MethodGet, "/api/f/public/a.jpg", nil)
+	req.Header.Set("If-Modified-Since", "Tue, 14 Nov 2023 22:13:19 GMT")
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("If-Modified-Since 过期期望 200，实际 %d", rec.Code)
+	}
+
+	// 非法 If-Modified-Since 忽略校验，返回 200
+	req = httptest.NewRequest(http.MethodGet, "/api/f/public/a.jpg", nil)
+	req.Header.Set("If-Modified-Since", "not-a-date")
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("非法 If-Modified-Since 期望 200，实际 %d", rec.Code)
+	}
+}
+
+func TestLocalFileETag(t *testing.T) {
+	updatedAt := time.Unix(1_700_000_000, 0)
+	withHash := &model.File{
+		ID:        7,
+		Size:      123,
+		UpdatedAt: updatedAt,
+		PrimaryEntity: &model.FileStorageEntity{
+			Etag: sql.NullString{String: "W/\"content-hash\"", Valid: true},
+		},
+	}
+	if got := localFileETag(withHash); got != `"content-hash"` {
+		t.Fatalf("应优先使用存储实体 ETag 并移除弱标签前缀，实际 %q", got)
+	}
+
+	fallback := &model.File{ID: 7, Size: 123, UpdatedAt: updatedAt}
+	if got := localFileETag(fallback); got == "" || got[0] != '"' || got[len(got)-1] != '"' {
+		t.Fatalf("缺少实体 ETag 时应生成带引号的回退 ETag，实际 %q", got)
+	}
+	firstETag := localFileETag(fallback)
+	secondETag := localFileETag(fallback)
+	if firstETag != secondETag {
+		t.Fatal("回退 ETag 应保持稳定")
 	}
 }
