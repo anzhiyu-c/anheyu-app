@@ -337,3 +337,40 @@ func TestHandleDirectDownload_AutoCompressFailureFallsBackToOriginal(t *testing.
 		t.Fatalf("处理失败应读取一次原图流，实际 %d 次", provider.streamCalls)
 	}
 }
+
+func TestHandleDirectDownload_OriginalStreamOverridesNoCacheHeaders(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	styleSvc := &recordingStyleService{err: image_style.ErrStyleNotApplicable}
+	provider := &streamingStorageProvider{body: []byte("ORIGINAL")}
+	h := newDirectLinkHandlerForStyleTest(styleSvc, provider)
+
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		// 模拟 NoCacheMiddleware 为非 /api/public/ 路由写入的默认头
+		c.Header("Cache-Control", "no-cache, no-store, must-revalidate, private, max-age=0")
+		c.Header("Pragma", "no-cache")
+		c.Header("Expires", "0")
+		c.Next()
+	})
+	router.GET("/api/f/:link/*filename", h.HandleDirectDownload)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/f/public/a.jpg", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("期望 200，实际 %d", rec.Code)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "public, max-age=604800" {
+		t.Fatalf("原图直链 Cache-Control 期望 public, max-age=604800，实际 %q", got)
+	}
+	if got := rec.Header().Get("Pragma"); got != "" {
+		t.Fatalf("原图直链不应保留 Pragma 头，实际 %q", got)
+	}
+	if got := rec.Header().Get("Expires"); got != "" {
+		t.Fatalf("原图直链不应保留 Expires 头，实际 %q", got)
+	}
+	if provider.streamCalls != 1 {
+		t.Fatalf("样式不适用时应回退读取原图流一次，实际 %d 次", provider.streamCalls)
+	}
+}

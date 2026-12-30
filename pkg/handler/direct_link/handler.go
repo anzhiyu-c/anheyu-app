@@ -198,6 +198,12 @@ func (h *DirectLinkHandler) HandleDirectDownload(c *gin.Context) {
 		}
 
 		// 本地存储：直接流式传输
+		// 直链内容为公开文件，允许浏览器与 CDN 缓存 7 天；同时清除全局防缓存中间件留下的
+		// Pragma / Expires，否则部分代理与浏览器仍会按 no-cache 每次回源（例如站点 favicon）。
+		c.Header("Cache-Control", "public, max-age=604800")
+		c.Writer.Header().Del("Pragma")
+		c.Writer.Header().Del("Expires")
+
 		encodedFileName := url.QueryEscape(filename)
 		c.Header("Content-Disposition", fmt.Sprintf("attachment; filename*=UTF-8''%s", encodedFileName))
 
@@ -344,6 +350,8 @@ func (h *DirectLinkHandler) serveStyledLocal(
 	c.Header("ETag", etag)
 	// 样式产物是幂等的（由原图版本 + style_hash 决定），缓存 7 天与 /api/image 接口保持一致。
 	c.Header("Cache-Control", "public, max-age=604800")
+	c.Writer.Header().Del("Pragma")
+	c.Writer.Header().Del("Expires")
 	if !result.LastModified.IsZero() {
 		c.Header("Last-Modified", result.LastModified.UTC().Format(http.TimeFormat))
 	}
