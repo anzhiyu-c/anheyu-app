@@ -243,10 +243,11 @@ func (h *DirectLinkHandler) HandleDirectDownload(c *gin.Context) {
 
 // serveOriginalLocal 流式返回本地原文件，支持条件缓存校验（ETag / If-Modified-Since）。
 //
-// 缓存策略按响应类型与 URL 是否带内容版本分级：
+// 缓存策略按响应类型与 URL 是否带当前内容的版本标识分级：
 //   - 普通附件（非 image/*）与样式处理临时失败时的回退：no-store；
-//   - 带内容版本参数（?v=...）的原图：public, max-age=604800；
-//   - 没有内容版本参数的原图：no-cache，每次复用前通过 ETag / Last-Modified 重验。
+//   - ?v=... 与当前文件 ETag 一致的原图：public, max-age=604800；
+//   - 无版本参数，或版本号无法确认随内容变化（文件名、旧版本等）的原图：
+//     no-cache，每次复用前通过 ETag / Last-Modified 重验。
 func (h *DirectLinkHandler) serveOriginalLocal(
 	c *gin.Context,
 	file *model.File,
@@ -265,11 +266,11 @@ func (h *DirectLinkHandler) serveOriginalLocal(
 
 	cacheControl := "no-store"
 	if !styleFallbackFailed && strings.HasPrefix(strings.ToLower(contentType), "image/") {
-		if hasContentVersion(c) {
-			// URL 带内容版本，内容变化会换 URL，可以安全长缓存。
+		if hasMatchingContentVersion(c, file) {
+			// 版本号与当前文件内容标识一致，可确认内容变化会换 URL，安全长缓存。
 			cacheControl = "public, max-age=604800"
 		} else {
-			// 无版本号的原图可能同址替换，使用 no-cache 保留缓存但强制重验。
+			// 无版本号或版本号无法确认内容版本的原图可能同址替换，缓存但强制重验。
 			cacheControl = "no-cache"
 		}
 	}
@@ -308,11 +309,26 @@ func (h *DirectLinkHandler) serveOriginalLocal(
 	}
 }
 
-// hasContentVersion 判断直链 URL 是否带有内容版本参数（前端约定为 ?v=...）。
-// 带版本参数的 URL 在内容变化时会换新 URL，可以安全长缓存；
-// 没有版本参数的 URL 可能同址替换内容，只能短缓存或重验。
-func hasContentVersion(c *gin.Context) bool {
-	return strings.TrimSpace(c.Query("v")) != ""
+// hasMatchingContentVersion 判断直链 URL 的 ?v=... 是否是当前文件的内容版本。
+// 仅当版本号与当前文件的 ETag 规范化后完全一致时，才能确认它随内容变化、
+// 且对应当前内容，允许长缓存；文件名主名（如 ?v=logo）、旧版本号等无法确认
+// 内容唯一性，必须继续使用 no-cache 并通过 ETag / Last-Modified 重验。
+func hasMatchingContentVersion(c *gin.Context, file *model.File) bool {
+	version := normalizeVersionToken(c.Query("v"))
+	if version == "" || file == nil {
+		return false
+	}
+	current := normalizeVersionToken(localFileETag(file))
+	return current != "" && version == current
+}
+
+// normalizeVersionToken 去掉版本标识两端空白、弱标签前缀与包裹引号，
+// 使 ?v=content-hash 能与 ETag "content-hash" / W/"content-hash" 对齐。
+func normalizeVersionToken(raw string) string {
+	token := strings.TrimSpace(raw)
+	token = strings.TrimPrefix(token, "W/")
+	token = strings.Trim(token, `"`)
+	return strings.TrimSpace(token)
 }
 
 // localFileETag 返回本地原图直链的 ETag；优先使用存储实体记录的内容哈希，

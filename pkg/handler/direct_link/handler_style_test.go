@@ -506,37 +506,179 @@ func newDirectLinkHandlerForFileTest(
 	return h, svc
 }
 
-func TestHandleDirectDownload_VersionedOriginalUsesLongCache(t *testing.T) {
+func TestHandleDirectDownload_ContentVersionCacheControl(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	tests := []struct {
+		name      string
+		filename  string
+		url       string
+		wantCache string
+		wantETag  string
+	}{
+		{
+			name:      "有效内容版本",
+			filename:  "a.jpg",
+			url:       "/api/f/public/a.jpg?v=content-100",
+			wantCache: "public, max-age=604800",
+			wantETag:  `"content-100"`,
+		},
+		{
+			name:      "文件名版本",
+			filename:  "logo.png",
+			url:       "/api/f/public/logo.png?v=logo",
+			wantCache: "no-cache",
+			wantETag:  `"content-100"`,
+		},
+		{
+			name:      "旧内容版本",
+			filename:  "logo.png",
+			url:       "/api/f/public/logo.png?v=old-hash",
+			wantCache: "no-cache",
+			wantETag:  `"content-100"`,
+		},
+		{
+			name:      "无版本参数",
+			filename:  "logo.png",
+			url:       "/api/f/public/logo.png",
+			wantCache: "no-cache",
+			wantETag:  `"content-100"`,
+		},
+	}
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			styleSvc := &recordingStyleService{err: image_style.ErrStyleNotApplicable}
+			provider := &streamingStorageProvider{body: []byte("ORIGINAL")}
+			h, _ := newDirectLinkHandlerForFileTest(&model.File{
+				ID:        42,
+				Name:      tc.filename,
+				Size:      8,
+				UpdatedAt: time.Unix(1_700_000_000, 0),
+				PrimaryEntity: &model.FileStorageEntity{
+					ID:       100,
+					Source:   sql.NullString{String: "/" + tc.filename, Valid: true},
+					MimeType: sql.NullString{String: "image/jpeg", Valid: true},
+					Etag:     sql.NullString{String: "content-100", Valid: true},
+				},
+			}, styleSvc, provider)
+			router := gin.New()
+			router.GET("/api/f/:publicID/*filename", h.HandleDirectDownload)
+
+			req := httptest.NewRequest(http.MethodGet, tc.url, nil)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("期望 200，实际 %d", rec.Code)
+			}
+			if got := rec.Header().Get("Cache-Control"); got != tc.wantCache {
+				t.Fatalf("Cache-Control 期望 %q，实际 %q", tc.wantCache, got)
+			}
+			if got := rec.Header().Get("ETag"); got != tc.wantETag {
+				t.Fatalf("ETag 期望 %q，实际 %q", tc.wantETag, got)
+			}
+		})
+	}
+}
+
+func TestHandleDirectDownload_SameNameReplacementWithFilenameVersionReloads(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	styleSvc := &recordingStyleService{err: image_style.ErrStyleNotApplicable}
-	provider := &streamingStorageProvider{body: []byte("ORIGINAL")}
-	h, _ := newDirectLinkHandlerForFileTest(&model.File{
+	provider := &streamingStorageProvider{body: []byte("ORIGINAL-V1")}
+	file := &model.File{
 		ID:        42,
-		Name:      "a.jpg",
-		Size:      8,
+		Name:      "logo.png",
+		Size:      11,
 		UpdatedAt: time.Unix(1_700_000_000, 0),
 		PrimaryEntity: &model.FileStorageEntity{
 			ID:       100,
-			Source:   sql.NullString{String: "/a.jpg", Valid: true},
-			MimeType: sql.NullString{String: "image/jpeg", Valid: true},
-			Etag:     sql.NullString{String: "orig-content-v1", Valid: true},
+			Source:   sql.NullString{String: "/logo.png", Valid: true},
+			MimeType: sql.NullString{String: "image/png", Valid: true},
+			Etag:     sql.NullString{String: "content-100", Valid: true},
 		},
-	}, styleSvc, provider)
+	}
+	h, svc := newDirectLinkHandlerForFileTest(file, styleSvc, provider)
 	router := gin.New()
 	router.GET("/api/f/:publicID/*filename", h.HandleDirectDownload)
+	const filenameVersionURL = "/api/f/public/logo.png?v=logo"
 
-	req := httptest.NewRequest(http.MethodGet, "/api/f/public/a.jpg?v=orig-content-v1", nil)
+	req := httptest.NewRequest(http.MethodGet, filenameVersionURL, nil)
 	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("首次请求期望 200，实际 %d", rec.Code)
+	}
+	oldETag := rec.Header().Get("ETag")
+	if oldETag != `"content-100"` {
+		t.Fatalf("首次响应 ETag 不符，实际 %q", oldETag)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-cache" {
+		t.Fatalf("文件名版本首次请求 Cache-Control 期望 no-cache，实际 %q", got)
+	}
+
+	// 同址替换图片：文件名与 ?v=logo URL 均保持不变，但物理实体与 ETag 已更新。
+	provider.body = []byte("NEW-CONTENT-V2")
+	svc.file = &model.File{
+		ID:        42,
+		Name:      "logo.png",
+		Size:      int64(len(provider.body)),
+		UpdatedAt: time.Unix(1_700_000_100, 0),
+		PrimaryEntity: &model.FileStorageEntity{
+			ID:       101,
+			Source:   sql.NullString{String: "/logo.png", Valid: true},
+			MimeType: sql.NullString{String: "image/png", Valid: true},
+			Etag:     sql.NullString{String: "content-200", Valid: true},
+		},
+	}
+
+	req = httptest.NewRequest(http.MethodGet, filenameVersionURL, nil)
+	req.Header.Set("If-None-Match", oldETag)
+	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
-		t.Fatalf("期望 200，实际 %d", rec.Code)
+		t.Fatalf("沿用 ?v=logo 并携带旧 ETag 期望 200 并返回新内容，实际 %d", rec.Code)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), provider.body) {
+		t.Fatalf("同名替换后应返回新内容，实际 %q", rec.Body.Bytes())
+	}
+	if got := rec.Header().Get("ETag"); got != `"content-200"` {
+		t.Fatalf("同名替换后 ETag 应更新为 \"content-200\"，实际 %q", got)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-cache" {
+		t.Fatalf("同名替换后沿用 ?v=logo Cache-Control 期望 no-cache，实际 %q", got)
+	}
+	if provider.streamCalls != 2 {
+		t.Fatalf("同名替换后应重新读取原图流，实际累计 %d 次", provider.streamCalls)
+	}
+
+	// 替换后仍携带旧内容版本号，也不能命中长缓存，应重验并返回新内容。
+	req = httptest.NewRequest(http.MethodGet, "/api/f/public/logo.png?v=content-100", nil)
+	req.Header.Set("If-None-Match", oldETag)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("旧内容版本在替换后请求期望 200，实际 %d", rec.Code)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), provider.body) {
+		t.Fatalf("旧内容版本在替换后应返回新内容，实际 %q", rec.Body.Bytes())
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-cache" {
+		t.Fatalf("旧内容版本在替换后 Cache-Control 期望 no-cache，实际 %q", got)
+	}
+	if provider.streamCalls != 3 {
+		t.Fatalf("旧内容版本在替换后应重新读取原图流，实际累计 %d 次", provider.streamCalls)
+	}
+
+	// 与新内容匹配的版本号可以长缓存。
+	req = httptest.NewRequest(http.MethodGet, "/api/f/public/logo.png?v=content-200", nil)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("替换后有效内容版本请求期望 200，实际 %d", rec.Code)
 	}
 	if got := rec.Header().Get("Cache-Control"); got != "public, max-age=604800" {
-		t.Fatalf("带内容版本的原图 Cache-Control 期望 public, max-age=604800，实际 %q", got)
-	}
-	if got := rec.Header().Get("ETag"); got != `"orig-content-v1"` {
-		t.Fatalf("ETag 不符，实际 %q", got)
+		t.Fatalf("替换后有效内容版本 Cache-Control 期望 public, max-age=604800，实际 %q", got)
 	}
 }
 
