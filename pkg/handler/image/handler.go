@@ -170,6 +170,8 @@ func writeStyleHeaders(c *gin.Context, mime, etag string, result *image_style.St
 	c.Header("Content-Type", mime)
 	c.Header("ETag", etag)
 	c.Header("Cache-Control", "public, max-age=604800")
+	c.Writer.Header().Del("Pragma")
+	c.Writer.Header().Del("Expires")
 	if !result.LastModified.IsZero() {
 		c.Header("Last-Modified", result.LastModified.UTC().Format(http.TimeFormat))
 	}

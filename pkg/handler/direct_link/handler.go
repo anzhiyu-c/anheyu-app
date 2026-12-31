@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -190,32 +191,17 @@ func (h *DirectLinkHandler) HandleDirectDownload(c *gin.Context) {
 		// 本地存储：先判断是否为图片样式请求。
 		// 路径形如 `/filename!styleName` 时走命名样式；
 		// 无样式时也交给 ImageStyleService 判定默认样式/自动压缩是否适用。
+		styleFallbackFailed := false
 		if h.styleSvc != nil {
 			styleName := extractLocalStyleName(c.Param("filename"), filename)
-			if handled := h.serveStyledLocal(c, file, policy, filename, styleName); handled {
+			handled, failed := h.serveStyledLocal(c, file, policy, filename, styleName)
+			if handled {
 				return
 			}
+			styleFallbackFailed = failed
 		}
 
-		// 本地存储：直接流式传输
-		encodedFileName := url.QueryEscape(filename)
-		c.Header("Content-Disposition", fmt.Sprintf("attachment; filename*=UTF-8''%s", encodedFileName))
-
-		// 确定 Content-Type：优先使用数据库中的 MimeType，如果为空或无效则根据文件扩展名推断
-		contentType := file.PrimaryEntity.MimeType.String
-		if contentType == "" || contentType == "text/plain" {
-			// 如果 MimeType 为空或是 text/plain，根据文件扩展名推断
-			contentType = getContentTypeFromFilename(filename)
-		}
-		c.Header("Content-Type", contentType)
-		c.Header("Content-Length", fmt.Sprintf("%d", file.Size))
-
-		throttledWriter := utils.NewThrottledWriter(c.Writer, speedLimit, c.Request.Context())
-
-		err = provider.Stream(c.Request.Context(), policy, file.PrimaryEntity.Source.String, throttledWriter)
-		if err != nil {
-			log.Printf("下载文件 [FileID: %d] 时流式传输失败: %v", file.ID, err)
-		}
+		h.serveOriginalLocal(c, file, policy, provider, filename, speedLimit, styleFallbackFailed)
 	} else {
 		// 云存储：重定向到直接下载链接
 		// 获取请求中的查询参数（用于图片处理，如 ?imageMogr2/format/avif）
@@ -253,6 +239,133 @@ func (h *DirectLinkHandler) HandleDirectDownload(c *gin.Context) {
 		// 302重定向到云存储的直接下载链接
 		c.Redirect(http.StatusFound, downloadURL)
 	}
+}
+
+// serveOriginalLocal 流式返回本地原文件，支持条件缓存校验（ETag / If-Modified-Since）。
+//
+// 缓存策略按响应类型与 URL 是否带当前内容的版本标识分级：
+//   - 普通附件（非 image/*）与样式处理临时失败时的回退：no-store；
+//   - ?v=... 与当前文件 ETag 一致的原图：public, max-age=604800；
+//   - 无版本参数，或版本号无法确认随内容变化（文件名、旧版本等）的原图：
+//     no-cache，每次复用前通过 ETag / Last-Modified 重验。
+func (h *DirectLinkHandler) serveOriginalLocal(
+	c *gin.Context,
+	file *model.File,
+	policy *model.StoragePolicy,
+	provider storage.IStorageProvider,
+	filename string,
+	speedLimit int64,
+	styleFallbackFailed bool,
+) {
+	// 确定 Content-Type：优先使用数据库中的 MimeType，如果为空或无效则根据文件扩展名推断
+	contentType := file.PrimaryEntity.MimeType.String
+	if contentType == "" || contentType == "text/plain" {
+		// 如果 MimeType 为空或是 text/plain，根据文件扩展名推断
+		contentType = getContentTypeFromFilename(filename)
+	}
+
+	cacheControl := "no-store"
+	if !styleFallbackFailed && strings.HasPrefix(strings.ToLower(contentType), "image/") {
+		if hasMatchingContentVersion(c, file) {
+			// 版本号与当前文件内容标识一致，可确认内容变化会换 URL，安全长缓存。
+			cacheControl = "public, max-age=604800"
+		} else {
+			// 无版本号或版本号无法确认内容版本的原图可能同址替换，缓存但强制重验。
+			cacheControl = "no-cache"
+		}
+	}
+	// 清除全局防缓存中间件留下的 Pragma / Expires，避免干扰上面按场景设置的 Cache-Control。
+	c.Header("Cache-Control", cacheControl)
+	c.Writer.Header().Del("Pragma")
+	c.Writer.Header().Del("Expires")
+
+	// 条件请求校验：ETag 优先于 If-Modified-Since，命中时直接 304 避免重复传输原图。
+	etag := localFileETag(file)
+	c.Header("ETag", etag)
+	lastModified := file.UpdatedAt
+	if !lastModified.IsZero() {
+		c.Header("Last-Modified", lastModified.UTC().Format(http.TimeFormat))
+	}
+	if image_style.MatchesIfNoneMatch(c.GetHeader("If-None-Match"), etag) {
+		c.Status(http.StatusNotModified)
+		return
+	}
+	if c.GetHeader("If-None-Match") == "" && isNotModifiedSince(c.GetHeader("If-Modified-Since"), lastModified) {
+		c.Status(http.StatusNotModified)
+		return
+	}
+
+	encodedFileName := url.QueryEscape(filename)
+	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename*=UTF-8''%s", encodedFileName))
+
+	c.Header("Content-Type", contentType)
+	c.Header("Content-Length", fmt.Sprintf("%d", file.Size))
+
+	throttledWriter := utils.NewThrottledWriter(c.Writer, speedLimit, c.Request.Context())
+
+	err := provider.Stream(c.Request.Context(), policy, file.PrimaryEntity.Source.String, throttledWriter)
+	if err != nil {
+		log.Printf("下载文件 [FileID: %d] 时流式传输失败: %v", file.ID, err)
+	}
+}
+
+// hasMatchingContentVersion 判断直链 URL 的 ?v=... 是否是当前文件的内容版本。
+// 仅当版本号与当前文件的 ETag 规范化后完全一致时，才能确认它随内容变化、
+// 且对应当前内容，允许长缓存；文件名主名（如 ?v=logo）、旧版本号等无法确认
+// 内容唯一性，必须继续使用 no-cache 并通过 ETag / Last-Modified 重验。
+func hasMatchingContentVersion(c *gin.Context, file *model.File) bool {
+	version := normalizeVersionToken(c.Query("v"))
+	if version == "" || file == nil {
+		return false
+	}
+	current := normalizeVersionToken(localFileETag(file))
+	return current != "" && version == current
+}
+
+// normalizeVersionToken 去掉版本标识两端空白、弱标签前缀与包裹引号，
+// 使 ?v=content-hash 能与 ETag "content-hash" / W/"content-hash" 对齐。
+func normalizeVersionToken(raw string) string {
+	token := strings.TrimSpace(raw)
+	token = strings.TrimPrefix(token, "W/")
+	token = strings.Trim(token, `"`)
+	return strings.TrimSpace(token)
+}
+
+// localFileETag 返回本地原图直链的 ETag；优先使用存储实体记录的内容哈希，
+// 取不到时退化为文件 ID/物理实体 ID/大小/更新时间的组合值。
+func localFileETag(file *model.File) string {
+	if file.PrimaryEntity != nil && file.PrimaryEntity.Etag.Valid {
+		if tag := strings.TrimSpace(file.PrimaryEntity.Etag.String); tag != "" {
+			tag = strings.TrimPrefix(tag, "W/")
+			tag = strings.Trim(tag, `"`)
+			if tag != "" {
+				return `"` + tag + `"`
+			}
+		}
+	}
+	entityID := uint64(0)
+	if file.PrimaryEntityID.Valid {
+		entityID = file.PrimaryEntityID.Uint64
+	} else if file.PrimaryEntity != nil {
+		entityID = uint64(file.PrimaryEntity.ID)
+	}
+	updated := int64(0)
+	if !file.UpdatedAt.IsZero() {
+		updated = file.UpdatedAt.UnixNano()
+	}
+	return fmt.Sprintf(`"%x-%x-%x-%x"`, file.ID, entityID, file.Size, updated)
+}
+
+// isNotModifiedSince 判断 If-Modified-Since 是否命中（HTTP-date 精度为秒）。
+func isNotModifiedSince(headerValue string, lastModified time.Time) bool {
+	if headerValue == "" || lastModified.IsZero() {
+		return false
+	}
+	since, err := http.ParseTime(headerValue)
+	if err != nil {
+		return false
+	}
+	return !lastModified.Truncate(time.Second).After(since)
 }
 
 // extractLocalStyleName 从路径中分离出本地策略适用的命名样式。
@@ -303,17 +416,19 @@ func isValidStyleName(s string) bool {
 }
 
 // serveStyledLocal 为本地存储策略的图片样式请求提供服务。
-// 成功响应后返回 true；返回 false 表示需要回退到原图流式输出
+// handled 为 true 表示已写出响应；handled 为 false 表示需要回退到原图流式输出
 // （如 styleSvc 未注入、样式不适用、处理失败等）。
+// styleFailed 为 true 表示样式处理临时失败（ErrStyleProcessFailed 或未知错误），
+// 调用方必须对这类回退响应使用 no-store，避免临时失败结果被长期缓存。
 func (h *DirectLinkHandler) serveStyledLocal(
 	c *gin.Context,
 	file *model.File,
 	policy *model.StoragePolicy,
 	filename string,
 	styleName string,
-) bool {
+) (handled bool, styleFailed bool) {
 	if h.styleSvc == nil {
-		return false
+		return false, false
 	}
 
 	req := &image_style.StyleRequest{
@@ -329,13 +444,16 @@ func (h *DirectLinkHandler) serveStyledLocal(
 		// 样式不适用或处理失败：回退到原图流式下载，而不是直接失败。
 		// ErrStyleNotFound 语义上样式名不存在，按 Plan 规范也应该回落，而非 404。
 		if errors.Is(err, image_style.ErrStyleNotApplicable) ||
-			errors.Is(err, image_style.ErrStyleNotFound) ||
-			errors.Is(err, image_style.ErrStyleProcessFailed) {
+			errors.Is(err, image_style.ErrStyleNotFound) {
 			log.Printf("[直链下载] 样式 %s 无法应用到 file=%d，回退原图: %v", styleName, file.ID, err)
-			return false
+			return false, false
 		}
-		log.Printf("[直链下载] 样式处理未知错误 file=%d style=%s: %v", file.ID, styleName, err)
-		return false
+		if errors.Is(err, image_style.ErrStyleProcessFailed) {
+			log.Printf("[直链下载] 样式 %s 处理失败 file=%d，临时回退原图: %v", styleName, file.ID, err)
+			return false, true
+		}
+		log.Printf("[直链下载] 样式处理未知错误 file=%d style=%s，临时回退原图: %v", file.ID, styleName, err)
+		return false, true
 	}
 	defer result.Reader.Close()
 
@@ -344,6 +462,8 @@ func (h *DirectLinkHandler) serveStyledLocal(
 	c.Header("ETag", etag)
 	// 样式产物是幂等的（由原图版本 + style_hash 决定），缓存 7 天与 /api/image 接口保持一致。
 	c.Header("Cache-Control", "public, max-age=604800")
+	c.Writer.Header().Del("Pragma")
+	c.Writer.Header().Del("Expires")
 	if !result.LastModified.IsZero() {
 		c.Header("Last-Modified", result.LastModified.UTC().Format(http.TimeFormat))
 	}
@@ -354,14 +474,14 @@ func (h *DirectLinkHandler) serveStyledLocal(
 	// If-None-Match 命中 → 304
 	if image_style.MatchesIfNoneMatch(c.GetHeader("If-None-Match"), etag) {
 		c.Status(http.StatusNotModified)
-		return true
+		return true, false
 	}
 
 	c.Status(http.StatusOK)
 	if _, err := io.Copy(c.Writer, result.Reader); err != nil {
 		log.Printf("[直链下载] 写响应失败 file=%d style=%s: %v", file.ID, styleName, err)
 	}
-	return true
+	return true, false
 }
 
 // extractStyleSeparatorFromPath 从URL路径中提取样式分隔符
