@@ -325,6 +325,101 @@ func TestGeoIPFallbackSkippedWhenPartialResultExists(t *testing.T) {
 	}
 }
 
+// 刷新失败的请求返回得更晚时，不能用开始时读到的旧缓存覆盖并发请求刚写入的经纬度
+func TestGeoIPLateFailureKeepsNewerCoordinates(t *testing.T) {
+	const ip = "202.96.134.133"
+	var hits atomic.Int32
+	arrived, release := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch hits.Add(1) {
+		case 1: // 写入有城市、无经纬度的缓存
+			fmt.Fprint(w, bodyNoCoords)
+		case 2: // 先发起的刷新：等并发请求写入缓存后才失败
+			close(arrived)
+			<-release
+			http.Error(w, "boom", http.StatusInternalServerError)
+		default:
+			fmt.Fprint(w, bodyShenzhen)
+		}
+	}))
+	t.Cleanup(server.Close)
+	regular := geoProvider{
+		name:      "main",
+		hasCoords: true,
+		buildURL:  func(ip string) string { return server.URL + "/?ip=" + ip },
+		parse:     parseBilibiliGeo,
+	}
+	fb := newFakeGeoUpstream(t, bodyCountryOnly)
+	fbProvider := fb.provider("fallback", false)
+	fbProvider.fallback = true
+	svc := newTestGeoService(t, regular, fbProvider)
+
+	if _, err := svc.Lookup(ip); err != nil {
+		t.Fatalf("seeding the cache failed: %v", err)
+	}
+	type lookup struct {
+		result *GeoIPResult
+		err    error
+	}
+	late := make(chan lookup, 1)
+	go func() {
+		result, err := svc.LookupFull(ip)
+		late <- lookup{result, err}
+	}()
+	<-arrived
+	fresh, err := svc.LookupFull(ip)
+	close(release)
+	if err != nil || !hasGeoCoords(fresh) {
+		t.Fatalf("concurrent lookup = %+v, %v, want coordinates", fresh, err)
+	}
+	if got := <-late; got.err != nil || got.result.City != "深圳" {
+		t.Fatalf("late failed lookup = %+v, %v, want the cached city", got.result, got.err)
+	}
+
+	cached := svc.loadCache(t.Context(), ip)
+	if cached == nil || !hasGeoCoords(cached) {
+		t.Fatalf("late failure overwrote the newer coordinates, cached = %+v", cached)
+	}
+	if fb.hits.Load() != 0 {
+		t.Fatalf("fallback hits=%d, want 0", fb.hits.Load())
+	}
+}
+
+// 刷新失败时直接返回缓存值，不回写，缓存项保持原有的过期时间
+func TestGeoIPFailedRefreshKeepsCacheExpiry(t *testing.T) {
+	const ip = "202.96.134.133"
+	main := newFakeGeoUpstream(t, bodyNoCoords)
+	fb := newFakeGeoUpstream(t, bodyCountryOnly)
+	fbProvider := fb.provider("fallback", false)
+	fbProvider.fallback = true
+	svc := newTestGeoService(t, main.provider("main", true), fbProvider)
+	expiry := func() time.Time {
+		item, ok := svc.cacheSvc.(*memoryCacheService).data.Load(geoCacheKeyPrefix + ip)
+		if !ok {
+			t.Fatal("cache entry is missing")
+		}
+		return item.(*cacheItem).expiration
+	}
+
+	if _, err := svc.Lookup(ip); err != nil {
+		t.Fatalf("seeding the cache failed: %v", err)
+	}
+	want := expiry()
+	main.fail.Store(true)
+	for i := 0; i < 2; i++ {
+		full, err := svc.LookupFull(ip)
+		if err != nil || full.City != "深圳" {
+			t.Fatalf("failed refresh %d = %+v, %v, want the cached city", i, full, err)
+		}
+		if got := expiry(); !got.Equal(want) {
+			t.Fatalf("failed refresh %d moved the expiry from %s to %s", i, want, got)
+		}
+	}
+	if fb.hits.Load() != 0 {
+		t.Fatalf("fallback hits=%d, want 0", fb.hits.Load())
+	}
+}
+
 func TestGeoIPRotationStaysEvenWithFallback(t *testing.T) {
 	const regular, rounds = 5, 6
 	fb := newFakeGeoUpstream(t, bodyCountryOnly)

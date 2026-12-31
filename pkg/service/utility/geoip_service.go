@@ -159,13 +159,8 @@ func (s *smartGeoIPService) resolve(ipStr string, needCoords bool) (*GeoIPResult
 	var errs []error
 	for _, p := range s.orderedProviders(needCoords) {
 		// 已有可用的不完整结果（本次查到的或缓存中的）时，兜底数据源无法改善它，不再请求
-		if p.fallback {
-			if partial == nil {
-				partial = cached
-			}
-			if partial != nil {
-				break
-			}
+		if p.fallback && (partial != nil || cached != nil) {
+			break
 		}
 		if ctx.Err() != nil {
 			errs = append(errs, fmt.Errorf("超出总查询时间 %s", geoLookupBudget))
@@ -193,6 +188,10 @@ func (s *smartGeoIPService) resolve(ipStr string, needCoords bool) (*GeoIPResult
 	if partial != nil {
 		s.storeCache(ctx, ipText, partial, geoPartialCacheTTL)
 		return partial, nil
+	}
+	// 本次没有查到新数据：直接返回缓存值，不回写，以免覆盖并发请求写入的更完整结果或改动原有的过期时间
+	if cached != nil {
+		return cached, nil
 	}
 	return nil, fmt.Errorf("所有IP定位数据源均查询失败: %w", errors.Join(errs...))
 }
