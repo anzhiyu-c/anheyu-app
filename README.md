@@ -63,6 +63,10 @@ git submodule update --init --recursive
 - 硬盘大于等于 1GB
 - CPU 大于等于 1 核
 
+### 升级说明
+
+- **IP 定位新增兜底数据源 InternetData**：只有其他数据源都查不到位置时，服务端才会把访客的 IP 地址发送给 `api.internetdata.io`。默认的《隐私政策》页面只在首次初始化时创建，升级不会修改已有页面。如果你的站点在升级前已经建好，请在后台编辑《隐私政策》，把 `internetdata.io` 加到公共 IP 定位接口的列表里。
+
 ## ✨ 主要功能
 
 - ✅ 支持 Markdown 编辑，富文本预览，分类标签管理

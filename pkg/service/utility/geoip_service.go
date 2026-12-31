@@ -81,8 +81,9 @@ func (p *geoProviderState) coolingDown(now time.Time) bool {
 type smartGeoIPService struct {
 	cacheSvc   CacheService
 	httpClient *http.Client
-	providers  []*geoProviderState
-	cursor     atomic.Uint64 // 轮询游标，每次查询后移一位，使请求均匀分摊到各数据源
+	providers  []*geoProviderState // 常规数据源，参与轮询
+	fallbacks  []*geoProviderState // 仅兜底的数据源，不参与轮询
+	cursor     atomic.Uint64       // 轮询游标，每次查询后移一位，使请求均匀分摊到各常规数据源
 }
 
 // NewGeoIPService 创建 IP 定位服务，内置数据源见 defaultGeoProviders。
@@ -91,15 +92,20 @@ func NewGeoIPService(cacheSvc CacheService) GeoIPService {
 }
 
 func newGeoIPServiceWithProviders(cacheSvc CacheService, client *http.Client, providers []geoProvider) *smartGeoIPService {
-	states := make([]*geoProviderState, 0, len(providers))
-	for _, p := range providers {
-		states = append(states, &geoProviderState{geoProvider: p})
-	}
-	return &smartGeoIPService{
+	s := &smartGeoIPService{
 		cacheSvc:   cacheSvc,
 		httpClient: client,
-		providers:  states,
+		providers:  make([]*geoProviderState, 0, len(providers)),
 	}
+	for _, p := range providers {
+		state := &geoProviderState{geoProvider: p}
+		if p.fallback {
+			s.fallbacks = append(s.fallbacks, state)
+		} else {
+			s.providers = append(s.providers, state)
+		}
+	}
+	return s
 }
 
 // Lookup 返回用于展示的归属地字符串（如 "广东 深圳"），失败时返回 "未知" 和错误。
@@ -144,13 +150,18 @@ func (s *smartGeoIPService) resolve(ipStr string, needCoords bool) (*GeoIPResult
 	ctx, cancel := context.WithTimeout(context.Background(), geoLookupBudget)
 	defer cancel()
 
-	if cached := s.loadCache(ctx, ipText); cached != nil && isGeoResultComplete(cached, needCoords) {
+	cached := s.loadCache(ctx, ipText)
+	if cached != nil && isGeoResultComplete(cached, needCoords) {
 		return cached, nil
 	}
 
 	var partial *GeoIPResult
 	var errs []error
 	for _, p := range s.orderedProviders(needCoords) {
+		// 已有可用的不完整结果（本次查到的或缓存中的）时，兜底数据源无法改善它，不再请求
+		if p.fallback && (partial != nil || cached != nil) {
+			break
+		}
 		if ctx.Err() != nil {
 			errs = append(errs, fmt.Errorf("超出总查询时间 %s", geoLookupBudget))
 			break
@@ -178,19 +189,23 @@ func (s *smartGeoIPService) resolve(ipStr string, needCoords bool) (*GeoIPResult
 		s.storeCache(ctx, ipText, partial, geoPartialCacheTTL)
 		return partial, nil
 	}
+	// 本次没有查到新数据：直接返回缓存值，不回写，以免覆盖并发请求写入的更完整结果或改动原有的过期时间
+	if cached != nil {
+		return cached, nil
+	}
 	return nil, fmt.Errorf("所有IP定位数据源均查询失败: %w", errors.Join(errs...))
 }
 
-// orderedProviders 生成本次查询的数据源顺序：从轮询游标开始，健康的在前、冷却中的在后（兜底）；
-// needCoords 时把能返回经纬度的数据源排在前面。
+// orderedProviders 生成本次查询的数据源顺序：常规数据源从轮询游标开始，健康的在前、冷却中的在后（兜底），
+// needCoords 时把能返回经纬度的排在前面；仅兜底（fallback）的数据源不参与轮询，始终排在最后。
 func (s *smartGeoIPService) orderedProviders(needCoords bool) []*geoProviderState {
 	n := len(s.providers)
 	if n == 0 {
-		return nil
+		return s.fallbacks
 	}
 	start := int((s.cursor.Add(1) - 1) % uint64(n))
 	now := time.Now()
-	healthy := make([]*geoProviderState, 0, n)
+	healthy := make([]*geoProviderState, 0, n+len(s.fallbacks))
 	var cooling []*geoProviderState
 	for i := 0; i < n; i++ {
 		p := s.providers[(start+i)%n]
@@ -206,7 +221,7 @@ func (s *smartGeoIPService) orderedProviders(needCoords bool) []*geoProviderStat
 			return boolRank(!a.hasCoords) - boolRank(!b.hasCoords)
 		})
 	}
-	return ordered
+	return append(ordered, s.fallbacks...)
 }
 
 // queryProvider 请求单个内置数据源并归一化结果。
